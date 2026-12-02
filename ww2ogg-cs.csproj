@@ -28,12 +28,4 @@
     <PackageReference Include="NVorbis" Version="0.10.5" />
   </ItemGroup>
 
-  <!-- External Vorbis codebook databases (required unless inline codebooks
-       are used); packed_codebooks.bin is the default, aoTuV_603 covers newer
-       WEM builds -->
-  <ItemGroup>
-    <None Include="packed_codebooks.bin" Link="packed_codebooks.bin" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="packed_codebooks_aoTuV_603.bin" Link="packed_codebooks_aoTuV_603.bin" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
 </Project>

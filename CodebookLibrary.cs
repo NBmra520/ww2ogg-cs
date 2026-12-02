@@ -9,6 +9,33 @@ namespace ww2ogg
     // (a preloaded library can be shared across conversions/threads).
     public sealed class CodebookLibrary
     {
+        internal const string DefaultEmbeddedSource = "builtin:aotuv603";
+        private const string StandardEmbeddedSource = "builtin:standard";
+
+        private static readonly Lazy<CodebookLibrary> EmbeddedAoTuV603 =
+            new Lazy<CodebookLibrary>(() => new CodebookLibrary(EmbeddedCodebooks.DecodeAoTuV603()));
+        private static readonly Lazy<CodebookLibrary> EmbeddedStandard =
+            new Lazy<CodebookLibrary>(() => new CodebookLibrary(EmbeddedCodebooks.DecodeStandard()));
+
+        internal static CodebookLibrary Load(string source)
+        {
+            Lazy<CodebookLibrary> embedded = GetEmbedded(source);
+            return embedded == null ? new CodebookLibrary(source) : embedded.Value;
+        }
+
+        internal static bool IsEmbeddedSource(string source) => GetEmbedded(source) != null;
+
+        private static Lazy<CodebookLibrary> GetEmbedded(string source)
+        {
+            if (source == null || string.Equals(source, DefaultEmbeddedSource, StringComparison.OrdinalIgnoreCase))
+                return EmbeddedAoTuV603;
+
+            if (string.Equals(source, StandardEmbeddedSource, StringComparison.OrdinalIgnoreCase))
+                return EmbeddedStandard;
+
+            return null;
+        }
+
         internal static int ILog(uint v)
         {
             int ret = 0;
@@ -53,9 +80,9 @@ namespace ww2ogg
             }
         }
 
-        private byte[] _codebookData;
-        private long[] _codebookOffsets;
-        private long _codebookCount;
+        private readonly byte[] _codebookData;
+        private readonly long[] _codebookOffsets;
+        private readonly long _codebookCount;
 
         public CodebookLibrary()
         {
@@ -65,24 +92,30 @@ namespace ww2ogg
         }
 
         public CodebookLibrary(string filename)
+            : this(ReadExternal(filename))
         {
-            _codebookData = null;
-            _codebookOffsets = null;
-            _codebookCount = 0;
+        }
 
-            byte[] data;
+        private static byte[] ReadExternal(string filename)
+        {
             try
             {
-                data = File.ReadAllBytes(filename);
+                return File.ReadAllBytes(filename);
             }
             catch (Exception)
             {
                 throw new FileOpenError(filename);
             }
+        }
 
+        private CodebookLibrary(byte[] data)
+        {
             long fileSize = data.Length;
-
+            if (fileSize < 4) throw new ParseErrorStr("invalid packed codebook table");
             long offsetOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan((int)fileSize - 4));
+            if (offsetOffset > fileSize - 4 || (fileSize - offsetOffset) % 4 != 0)
+                throw new ParseErrorStr("invalid packed codebook table");
+
             _codebookCount = (fileSize - offsetOffset) / 4;
 
             _codebookData = new byte[offsetOffset];

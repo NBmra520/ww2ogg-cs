@@ -241,6 +241,10 @@ namespace ww2ogg
 
             r.Seek(r.Position + 4);
             uint didxSize = r.U32();
+            if (didxSize % 12 != 0 || didxSize > data.Length - r.Position - 8)
+            {
+                throw new ParseErrorStr("BNK: invalid DIDX size");
+            }
             int nWems = (int)(didxSize / 12);
 
             uint[] wemId = new uint[nWems];

@@ -43,7 +43,7 @@ namespace ww2ogg
         }
     }
 
-    // Pull individual bits (LSB first) off a stream. Port of Bit_stream.
+    // Read fields (LSB first) without advancing beyond their last byte.
     internal sealed class BitReader
     {
         public class OutOfBits : Exception { }
@@ -60,27 +60,27 @@ namespace ww2ogg
 
         public ulong TotalBitsRead => _totalBitsRead;
 
-        public bool GetBit()
-        {
-            if (_bitsLeft == 0)
-            {
-                int c = _s.ReadByte();
-                if (c < 0) throw new OutOfBits();
-                _bitBuffer = (byte)c;
-                _bitsLeft = 8;
-            }
-            _totalBitsRead++;
-            _bitsLeft--;
-            return (_bitBuffer & (0x80 >> _bitsLeft)) != 0;
-        }
-
         public uint Read(int bitSize)
         {
             if (bitSize > 32) throw new ArgumentException("too many bits");
             uint total = 0;
-            for (int i = 0; i < bitSize; i++)
+            for (int offset = 0; offset < bitSize;)
             {
-                if (GetBit()) total |= (1U << i);
+                if (_bitsLeft == 0)
+                {
+                    int next = _s.ReadByte();
+                    if (next < 0) throw new OutOfBits();
+                    _bitBuffer = (byte)next;
+                    _bitsLeft = 8;
+                }
+
+                int count = Math.Min(_bitsLeft, bitSize - offset);
+                uint mask = (1U << count) - 1;
+                total |= (_bitBuffer & mask) << offset;
+                _bitBuffer >>= count;
+                _bitsLeft -= count;
+                _totalBitsRead += (uint)count;
+                offset += count;
             }
             return total;
         }
@@ -96,35 +96,23 @@ namespace ww2ogg
         private const int HeaderBytes = 27;
         private const int MaxSegments = 255;
         private const int SegmentSize = 255;
+        private const int PayloadOffset = HeaderBytes + MaxSegments;
+        private const int MaxPayloadBytes = SegmentSize * MaxSegments;
 
         private readonly Stream _os;
         private byte _bitBuffer;
-        private uint _bitsStored;
+        private int _bitsStored;
 
-        private uint _payloadBytes;
+        private int _payloadBytes;
         private bool _first = true;
         private bool _continued;
-        private readonly byte[] _pageBuffer = new byte[HeaderBytes + MaxSegments + SegmentSize * MaxSegments];
+        private readonly byte[] _pageBuffer = new byte[PayloadOffset + MaxPayloadBytes];
         private uint _granule;
         private uint _seqno;
 
         public BitWriter(Stream os)
         {
             _os = os;
-        }
-
-        public void PutBit(bool bit)
-        {
-            if (bit)
-            {
-                _bitBuffer |= (byte)(1 << (int)_bitsStored);
-            }
-
-            _bitsStored++;
-            if (_bitsStored == 8)
-            {
-                FlushBits();
-            }
         }
 
         public void SetGranule(uint g)
@@ -139,22 +127,61 @@ namespace ww2ogg
             if (n > 32) throw new TooManyBits();
             if (n > 0 && (v >> (n - 1)) > 1U) throw new IntTooBig();
 
-            for (int i = 0; i < n; i++)
+            while (n > 0)
             {
-                PutBit((v & (1U << i)) != 0);
+                int count = Math.Min(n, 8 - _bitsStored);
+                uint mask = (1U << count) - 1;
+                _bitBuffer |= (byte)((v & mask) << _bitsStored);
+                _bitsStored += count;
+                if (_bitsStored == 8)
+                {
+                    FlushBits();
+                }
+
+                n -= count;
+                v >>= count;
             }
         }
 
-        public void FlushBits()
+        public void WriteBytes(ReadOnlySpan<byte> bytes)
+        {
+            int count = Math.Min(bytes.Length, MaxPayloadBytes - _payloadBytes);
+            Span<byte> destination = _pageBuffer.AsSpan(PayloadOffset + _payloadBytes, count);
+            if (_bitsStored == 0)
+            {
+                bytes.Slice(0, count).CopyTo(destination);
+            }
+            else
+            {
+                // A modified packet retains a bit offset through the end of its payload.
+                int shift = _bitsStored;
+                byte carry = _bitBuffer;
+                for (int i = 0; i < count; i++)
+                {
+                    byte value = bytes[i];
+                    destination[i] = (byte)(carry | (value << shift));
+                    carry = (byte)(value >> (8 - shift));
+                }
+                _bitBuffer = carry;
+            }
+            _payloadBytes += count;
+            if (count < bytes.Length)
+            {
+                // Let the regular writer report overflow after retaining the full page.
+                Write(bytes[count], 8);
+            }
+        }
+
+        private void FlushBits()
         {
             if (_bitsStored != 0)
             {
-                if (_payloadBytes == SegmentSize * MaxSegments)
+                if (_payloadBytes == MaxPayloadBytes)
                 {
                     throw new ParseErrorStr("ran out of space in an Ogg packet");
                 }
 
-                _pageBuffer[HeaderBytes + MaxSegments + _payloadBytes] = _bitBuffer;
+                _pageBuffer[PayloadOffset + _payloadBytes] = _bitBuffer;
                 _payloadBytes++;
 
                 _bitsStored = 0;
@@ -164,21 +191,17 @@ namespace ww2ogg
 
         public void FlushPage(bool nextContinued = false, bool last = false)
         {
-            if (_payloadBytes != SegmentSize * MaxSegments)
+            if (_payloadBytes != MaxPayloadBytes)
             {
                 FlushBits();
             }
 
             if (_payloadBytes != 0)
             {
-                uint segments = (_payloadBytes + SegmentSize) / SegmentSize;  // intentionally round up
+                int segments = (_payloadBytes + SegmentSize) / SegmentSize;  // intentionally round up
                 if (segments == MaxSegments + 1) segments = MaxSegments; // at max eschews the final 0
 
-                // move payload back
-                for (uint i = 0; i < _payloadBytes; i++)
-                {
-                    _pageBuffer[HeaderBytes + segments + i] = _pageBuffer[HeaderBytes + MaxSegments + i];
-                }
+                _pageBuffer.AsSpan(PayloadOffset, _payloadBytes).CopyTo(_pageBuffer.AsSpan(HeaderBytes + segments));
 
                 _pageBuffer[0] = (byte)'O';
                 _pageBuffer[1] = (byte)'g';
@@ -198,8 +221,8 @@ namespace ww2ogg
                 _pageBuffer[26] = (byte)segments;          // segment count
 
                 // lacing values
-                uint bytesLeft = _payloadBytes;
-                for (uint i = 0; i < segments; i++)
+                int bytesLeft = _payloadBytes;
+                for (int i = 0; i < segments; i++)
                 {
                     if (bytesLeft >= SegmentSize)
                     {
@@ -213,7 +236,7 @@ namespace ww2ogg
                 }
 
                 // checksum
-                int pageLength = HeaderBytes + (int)segments + (int)_payloadBytes;
+                int pageLength = HeaderBytes + segments + _payloadBytes;
                 BinIo.Write32Le(_pageBuffer, 22, Crc32.Checksum(_pageBuffer, pageLength));
 
                 // output to stream

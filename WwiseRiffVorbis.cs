@@ -26,6 +26,7 @@ namespace ww2ogg
         private readonly string _fileName;
         private readonly string _codebooksName;
         private readonly Stream _infile;
+        private readonly byte[] _inputData;
         private long _fileSize;
 
         private bool _littleEndian;
@@ -181,6 +182,7 @@ namespace ww2ogg
             _dataSize = -1;
 
             _infile = new MemoryStream(inputData, false);
+            _inputData = inputData;
 
             _inlineCodebooks = inlineCodebooks;
             _fullSetup = fullSetup;
@@ -479,7 +481,9 @@ namespace ww2ogg
             }
             else
             {
-                Console.WriteLine("- external codebooks (" + _codebooksName + ")");
+                string source = _codebooksName ?? CodebookLibrary.DefaultEmbeddedSource;
+                string storage = CodebookLibrary.IsEmbeddedSource(_codebooksName) ? "built-in" : "external";
+                Console.WriteLine("- " + storage + " codebooks (" + source + ")");
             }
 
             if (_modPackets)
@@ -521,6 +525,7 @@ namespace ww2ogg
                     // final page is clamped to the sample count from the RIFF header.
                     uint computedGranule = 0;
                     int prevBlocksize = 0;
+                    uint modeMask = (1U << modeBits) - 1;
 
                     while (offset < endOffset)
                     {
@@ -548,9 +553,6 @@ namespace ww2ogg
                             throw new ParseErrorStr("page header truncated");
                         }
 
-                        offset = payloadOffset;
-
-                        _infile.Position = offset;
                         // HACK: don't know what to do here
                         if (granule == 0xFFFFFFFFU)
                         {
@@ -574,39 +576,31 @@ namespace ww2ogg
                             // OUT: 1 bit packet type (0 == audio)
                             os.Write(0, 1);
 
-                            uint modeNumber;
-                            uint remainder;
+                            int first = _infile.ReadByte();
+                            if (first < 0) throw new BitReader.OutOfBits();
 
-                            {
-                                // collect mode number from first byte
+                            // IN/OUT: N bit mode number (max 6 bits)
+                            uint modeNumber = (uint)first & modeMask;
+                            os.Write(modeNumber, modeBits);
 
-                                BitReader ss = new BitReader(_infile);
-
-                                // IN/OUT: N bit mode number (max 6 bits)
-                                modeNumber = ss.Read(modeBits);
-                                os.Write(modeNumber, modeBits);
-
-                                // IN: remaining bits of first (input) byte
-                                remainder = ss.Read(8 - modeBits);
-                            }
-
-                            if (modeBlockflag[modeNumber])
+                            bool blockflag = modeBlockflag[modeNumber];
+                            if (blockflag)
                             {
                                 // long window, peek at next frame
 
-                                _infile.Position = nextOffset;
                                 bool nextBlockflag = false;
                                 if (nextOffset + packetHeaderSize <= endOffset)
                                 {
-                                    // mod_packets always goes with 6-byte headers
                                     PacketHeader nextAudioPacket = ReadPacket(nextOffset, _noGranule);
-                                    uint nextPacketSize = nextAudioPacket.Size;
-                                    if (nextPacketSize > 0)
+                                    if (nextAudioPacket.Size > 0)
                                     {
-                                        _infile.Position = nextAudioPacket.PayloadOffset;
-
-                                        BitReader ss = new BitReader(_infile);
-                                        uint nextModeNumber = ss.Read(modeBits);
+                                        uint nextModeNumber = 0;
+                                        if (modeBits != 0)
+                                        {
+                                            int next = _infile.ReadByte();
+                                            if (next < 0) throw new BitReader.OutOfBits();
+                                            nextModeNumber = (uint)next & modeMask;
+                                        }
 
                                         nextBlockflag = modeBlockflag[nextModeNumber];
                                     }
@@ -617,16 +611,13 @@ namespace ww2ogg
 
                                 // OUT: next window type bit
                                 os.Write(nextBlockflag ? 1U : 0U, 1);
-
-                                // fix seek for rest of stream
-                                _infile.Position = offset + 1;
                             }
 
-                            prevBlockflag = modeBlockflag[modeNumber];
-                            curBlocksize = 1 << (modeBlockflag[modeNumber] ? _blocksize1Pow : _blocksize0Pow);
+                            prevBlockflag = blockflag;
+                            curBlocksize = 1 << (blockflag ? _blocksize1Pow : _blocksize0Pow);
 
                             // OUT: remaining bits of first (input) byte
-                            os.Write(remainder, 8 - modeBits);
+                            os.Write((uint)first >> modeBits, 8 - modeBits);
                         }
                         else
                         {
@@ -640,7 +631,7 @@ namespace ww2ogg
                             // for granule position computation on "no granule" streams
                             if (modeBlockflag != null && modeBits > 0)
                             {
-                                uint modeNumber = ((uint)v >> 1) & ((1U << modeBits) - 1U);
+                                uint modeNumber = ((uint)v >> 1) & modeMask;
                                 curBlocksize = 1 << (modeBlockflag[modeNumber] ? _blocksize1Pow : _blocksize0Pow);
                             }
 
@@ -648,14 +639,16 @@ namespace ww2ogg
                         }
 
                         // remainder of packet
-                        for (uint i = 1; i < size; i++)
+                        if (size > 1)
                         {
-                            int v = _infile.ReadByte();
-                            if (v < 0)
+                            int tailOffset = (int)payloadOffset + 1;
+                            int available = _inputData.Length - tailOffset;
+                            int count = (int)Math.Min(size - 1, (uint)available);
+                            os.WriteBytes(_inputData.AsSpan(tailOffset, count));
+                            if (count < size - 1)
                             {
                                 throw new ParseErrorStr("file truncated");
                             }
-                            os.Write((uint)v, 8);
                         }
 
                         offset = nextOffset;
@@ -799,7 +792,7 @@ namespace ww2ogg
                 {
                     /* external codebooks */
 
-                    CodebookLibrary cbl = _sharedCodebooks ?? new CodebookLibrary(_codebooksName);
+                    CodebookLibrary cbl = _sharedCodebooks ?? CodebookLibrary.Load(_codebooksName);
 
                     for (uint i = 0; i < codebookCount; i++)
                     {

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 
@@ -108,61 +109,36 @@ namespace ww2ogg
         // True when the RIFF 'data' chunk carries an Ogg Opus bitstream.
         public static bool IsOpusWem(byte[] data)
         {
-            try
+            return IsOpusWem(data.AsSpan());
+        }
+
+        internal static bool IsOpusWem(ReadOnlySpan<byte> data)
+        {
+            if (data.Length < 48) return false;
+
+            bool littleEndian = data.StartsWith("RIFF"u8);
+            if (!littleEndian && !data.StartsWith("RIFX"u8)) return false;
+
+            long riffSize = 8L + (littleEndian
+                ? BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4))
+                : BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4)));
+            if (riffSize > data.Length) return false;
+
+            long chunkOffset = 12;
+            while (chunkOffset + 8 <= riffSize)
             {
-                if (data == null || data.Length < 48) return false;
-
-                bool le;
-                if (data[0] == (byte)'R' && data[1] == (byte)'I'
-                    && data[2] == (byte)'F' && data[3] == (byte)'F')
+                ReadOnlySpan<byte> chunkHeader = data.Slice((int)chunkOffset, 8);
+                int payload = (int)chunkOffset + 8;
+                if (chunkHeader.StartsWith("data"u8))
                 {
-                    le = true;
-                }
-                else if (data[0] == (byte)'R' && data[1] == (byte)'I'
-                    && data[2] == (byte)'F' && data[3] == (byte)'X')
-                {
-                    le = false;
-                }
-                else
-                {
-                    return false;
+                    ReadOnlySpan<byte> ogg = data.Slice(payload, (int)Math.Min(4096, riffSize - payload));
+                    return ogg.StartsWith("OggS"u8) && ContainsOpusHead(ogg);
                 }
 
-                long riffSize = (le
-                        ? (uint)(data[4] | (data[5] << 8) | (data[6] << 16) | (data[7] << 24))
-                        : (uint)((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]))
-                    + 8;
-                if (riffSize > data.Length) return false;
-
-                long chunkOffset = 12;
-                while (chunkOffset + 8 <= riffSize)
-                {
-                    uint chunkSize = le
-                        ? (uint)(data[chunkOffset + 4]
-                            | (data[chunkOffset + 5] << 8)
-                            | (data[chunkOffset + 6] << 16)
-                            | (data[chunkOffset + 7] << 24))
-                        : (uint)((data[chunkOffset + 4] << 24)
-                            | (data[chunkOffset + 5] << 16)
-                            | (data[chunkOffset + 6] << 8)
-                            | data[chunkOffset + 7]);
-
-                    string fourCc = Encoding.ASCII.GetString(data, (int)chunkOffset, 4);
-                    if (fourCc == "data")
-                    {
-                        long payload = chunkOffset + 8;
-                        if (payload + 8 > data.Length) return false;
-                        return data[payload] == (byte)'O' && data[payload + 1] == (byte)'g'
-                            && data[payload + 2] == (byte)'g' && data[payload + 3] == (byte)'S'
-                            && ContainsOpusHead(data, payload, Math.Min((long)4096, riffSize - payload));
-                    }
-
-                    chunkOffset += 8 + chunkSize + (chunkSize & 1);
-                }
-            }
-            catch
-            {
-                return false;
+                uint chunkSize = littleEndian
+                    ? BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.Slice(4))
+                    : BinaryPrimitives.ReadUInt32BigEndian(chunkHeader.Slice(4));
+                chunkOffset = payload + (long)chunkSize + (chunkSize & 1);
             }
 
             return false;
@@ -187,26 +163,10 @@ namespace ww2ogg
                 + _oggData.Length + " bytes)");
         }
 
-        private static bool ContainsOpusHead(byte[] ogg)
+        private static bool ContainsOpusHead(ReadOnlySpan<byte> ogg)
         {
-            return ContainsOpusHead(ogg, 0, ogg.Length);
-        }
-
-        private static bool ContainsOpusHead(byte[] buf, long offset, long count)
-        {
-            // "OpusHead" inside the first BOS page
-            long end = Math.Min(buf.Length, offset + count);
-            for (long i = offset + 27; i + 8 <= end; i++)
-            {
-                if (buf[i] == (byte)'O' && buf[i + 1] == (byte)'p'
-                    && buf[i + 2] == (byte)'u' && buf[i + 3] == (byte)'s'
-                    && buf[i + 4] == (byte)'H' && buf[i + 5] == (byte)'e'
-                    && buf[i + 6] == (byte)'a' && buf[i + 7] == (byte)'d')
-                {
-                    return true;
-                }
-            }
-            return false;
+            const int OggHeaderSize = 27;
+            return ogg.Length >= OggHeaderSize + 8 && ogg.Slice(OggHeaderSize).IndexOf("OpusHead"u8) >= 0;
         }
 
         private ushort Read16(byte[] d, long offset)

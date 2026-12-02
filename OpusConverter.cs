@@ -1,7 +1,7 @@
 using System;
-using System.Collections.Generic;
+using System.Buffers.Binary;
 using System.IO;
-using System.Text;
+using System.Runtime.InteropServices;
 using Concentus.Structs;
 
 namespace ww2ogg
@@ -15,6 +15,7 @@ namespace ww2ogg
     public static class OpusConverter
     {
         public const int OpusSampleRate = 48000;
+        private const int MaxFrameSamples = 5760;
 
         public sealed class PcmResult
         {
@@ -25,19 +26,22 @@ namespace ww2ogg
 
         public static PcmResult DecodeOggOpus(byte[] ogg)
         {
-            return DecodeOggOpus(new MemoryStream(ogg, false));
+            ArgumentNullException.ThrowIfNull(ogg);
+            return DecodeOggOpus(ogg, ogg.Length);
         }
 
         public static PcmResult DecodeOggOpus(Stream oggStream)
         {
-            byte[] ogg;
             using (MemoryStream ms = new MemoryStream())
             {
                 oggStream.Position = 0;
                 oggStream.CopyTo(ms);
-                ogg = ms.ToArray();
+                return DecodeOggOpus(ms.GetBuffer(), (int)ms.Length);
             }
+        }
 
+        private static PcmResult DecodeOggOpus(byte[] ogg, int length)
+        {
             int channels = 0;
             int preSkip = 0;
             short outputGain = 0;
@@ -47,12 +51,13 @@ namespace ww2ogg
             bool eosSeen = false;
 
             OpusDecoder decoder = null;
+            short[] pcm = null;
             using (MemoryStream rawPcm = new MemoryStream())
+            using (MemoryStream partial = new MemoryStream())
             {
                 int pos = 0;
-                List<byte> partial = null;
 
-                while (pos + 27 <= ogg.Length)
+                while (length - pos >= 27)
                 {
                     if (ogg[pos] != (byte)'O' || ogg[pos + 1] != (byte)'g'
                         || ogg[pos + 2] != (byte)'g' || ogg[pos + 3] != (byte)'S')
@@ -64,9 +69,13 @@ namespace ww2ogg
                     if (version != 0) throw new ParseErrorStr("unsupported Ogg version " + version);
 
                     byte headerType = ogg[pos + 5];
-                    long granule = ReadInt64Le(ogg, pos + 6);
+                    long granule = BinaryPrimitives.ReadInt64LittleEndian(ogg.AsSpan(pos + 6));
                     int segmentCount = ogg[pos + 26];
                     int tableStart = pos + 27;
+                    if (segmentCount > length - tableStart)
+                    {
+                        throw new ParseErrorStr("Ogg page truncated");
+                    }
                     int bodyStart = tableStart + segmentCount;
 
                     int bodyLength = 0;
@@ -75,89 +84,79 @@ namespace ww2ogg
                         bodyLength += ogg[tableStart + i];
                     }
 
-                    if (bodyStart + bodyLength > ogg.Length)
+                    if (bodyLength > length - bodyStart)
                     {
                         throw new ParseErrorStr("Ogg page truncated");
                     }
 
+                    if (segmentCount != 0)
+                    {
+                        if ((headerType & 1) == 0) partial.SetLength(0);
+                        else if (partial.Length == 0)
+                        {
+                            throw new ParseErrorStr("continued Ogg packet with no start");
+                        }
+                    }
+
+                    int packetStart = bodyStart;
                     int bodyPos = bodyStart;
                     for (int i = 0; i < segmentCount; i++)
                     {
                         int lacing = ogg[tableStart + i];
-
-                        if (i == 0 && (headerType & 1) != 0)
-                        {
-                            // page continues a packet that began on the previous page
-                            if (partial == null)
-                            {
-                                throw new ParseErrorStr("continued Ogg packet with no start");
-                            }
-                        }
-                        else if (i == 0)
-                        {
-                            if (partial != null)
-                            {
-                                // previous page ended mid-packet without continuation
-                                partial = null;
-                            }
-                            partial = new List<byte>();
-                        }
-                        else if (partial == null)
-                        {
-                            partial = new List<byte>();
-                        }
-
-                        for (int j = 0; j < lacing; j++)
-                        {
-                            partial.Add(ogg[bodyPos + j]);
-                        }
                         bodyPos += lacing;
+                        if (lacing == 255) continue;
 
-                        if (lacing < 255)
+                        int packetOffset = packetStart;
+                        int packetLength = bodyPos - packetStart;
+                        byte[] packet = ogg;
+                        // Only packets that cross a page boundary need to be copied.
+                        bool continued = partial.Length != 0;
+                        if (continued)
                         {
-                            byte[] packet = partial.ToArray();
-                            partial = null;
+                            partial.Write(ogg, packetOffset, packetLength);
+                            packet = partial.GetBuffer();
+                            packetOffset = 0;
+                            packetLength = (int)partial.Length;
+                        }
+                        packetStart = bodyPos;
 
-                            if (headerPackets == 0)
+                        if (headerPackets == 0)
+                        {
+                            ParseOpusHead(packet.AsSpan(packetOffset, packetLength),
+                                ref channels, ref preSkip, ref outputGain);
+                            decoder = new OpusDecoder(OpusSampleRate, channels);
+                            pcm = new short[MaxFrameSamples * channels];
+                            headerPackets++;
+                        }
+                        else if (headerPackets == 1)
+                        {
+                            CheckOpusTags(packet.AsSpan(packetOffset, packetLength));
+                            headerPackets++;
+                        }
+                        else
+                        {
+                            int samplesPerChannel;
+                            try
                             {
-                                ParseOpusHead(packet, ref channels, ref preSkip, ref outputGain);
-                                decoder = new OpusDecoder(OpusSampleRate, channels);
-                                headerPackets++;
+                                samplesPerChannel = decoder.Decode(
+                                    packet, packetOffset, packetLength, pcm, 0, MaxFrameSamples, false);
                             }
-                            else if (headerPackets == 1)
+                            catch (Exception ex)
                             {
-                                CheckOpusTags(packet);
-                                headerPackets++;
+                                throw new ParseErrorStr("Opus decode failed: " + ex.Message);
                             }
-                            else
+
+                            if (samplesPerChannel > 0)
                             {
-                                if (decoder == null)
-                                {
-                                    throw new ParseErrorStr("audio packet before OpusHead");
-                                }
-
-                                short[] pcm = new short[5760 * channels];
-                                int samplesPerChannel;
-                                try
-                                {
-                                    samplesPerChannel = decoder.Decode(
-                                        packet, 0, packet.Length, pcm, 0, 5760, false);
-                                }
-                                catch (Exception ex)
-                                {
-                                    throw new ParseErrorStr("Opus decode failed: " + ex.Message);
-                                }
-
-                                if (samplesPerChannel > 0)
-                                {
-                                    byte[] interleaved = new byte[samplesPerChannel * channels * 2];
-                                    Buffer.BlockCopy(pcm, 0, interleaved, 0, interleaved.Length);
-                                    rawPcm.Write(interleaved, 0, interleaved.Length);
-                                    decodedSamples += samplesPerChannel;
-                                }
+                                rawPcm.Write(MemoryMarshal.AsBytes(pcm.AsSpan(0, samplesPerChannel * channels)));
+                                decodedSamples += samplesPerChannel;
                             }
                         }
+
+                        if (continued) partial.SetLength(0);
                     }
+
+                    if (packetStart < bodyPos) partial.Write(ogg, packetStart, bodyPos - packetStart);
 
                     if (granule > 0) finalGranule = granule;
                     if ((headerType & 4) != 0) eosSeen = true;
@@ -185,9 +184,8 @@ namespace ww2ogg
                 long startByte = (long)preSkip * channels * 2;
                 int keepBytes = (int)(keepSamples * channels * 2);
 
-                byte[] raw = rawPcm.ToArray();
-                byte[] trimmed = new byte[keepBytes];
-                Buffer.BlockCopy(raw, (int)startByte, trimmed, 0, keepBytes);
+                byte[] trimmed = rawPcm.GetBuffer().AsSpan(0, (int)rawPcm.Length)
+                    .Slice((int)startByte, keepBytes).ToArray();
 
                 if (outputGain != 0)
                 {
@@ -203,14 +201,10 @@ namespace ww2ogg
             }
         }
 
-        private static void ParseOpusHead(byte[] packet, ref int channels,
+        private static void ParseOpusHead(ReadOnlySpan<byte> packet, ref int channels,
             ref int preSkip, ref short outputGain)
         {
-            if (packet.Length < 19
-                || packet[0] != (byte)'O' || packet[1] != (byte)'p'
-                || packet[2] != (byte)'u' || packet[3] != (byte)'s'
-                || packet[4] != (byte)'H' || packet[5] != (byte)'e'
-                || packet[6] != (byte)'a' || packet[7] != (byte)'d')
+            if (packet.Length < 19 || !packet.StartsWith("OpusHead"u8))
             {
                 throw new ParseErrorStr("bad OpusHead packet");
             }
@@ -228,13 +222,9 @@ namespace ww2ogg
             }
         }
 
-        private static void CheckOpusTags(byte[] packet)
+        private static void CheckOpusTags(ReadOnlySpan<byte> packet)
         {
-            if (packet.Length < 8
-                || packet[0] != (byte)'O' || packet[1] != (byte)'p'
-                || packet[2] != (byte)'u' || packet[3] != (byte)'s'
-                || packet[4] != (byte)'T' || packet[5] != (byte)'a'
-                || packet[6] != (byte)'g' || packet[7] != (byte)'s')
+            if (!packet.StartsWith("OpusTags"u8))
             {
                 throw new ParseErrorStr("bad OpusTags packet");
             }
@@ -254,16 +244,6 @@ namespace ww2ogg
                 pcm16[i] = (byte)(o & 0xFF);
                 pcm16[i + 1] = (byte)(o >> 8);
             }
-        }
-
-        private static long ReadInt64Le(byte[] d, int offset)
-        {
-            long v = 0;
-            for (int i = 0; i < 8; i++)
-            {
-                v |= (long)d[offset + i] << (8 * i);
-            }
-            return v;
         }
     }
 }

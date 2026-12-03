@@ -10,7 +10,7 @@ It keeps the original Vorbis conversion logic and adds support for Opus WEMs, qu
 
 | | original ww2ogg | ww2ogg-cs |
 | --- | --- | --- |
-| Language / runtime | C++ | C#, `.NET 10` |
+| Language / runtime | C++ | C#, `.NET 11` |
 | Vorbis WEM to Ogg | yes | yes |
 | Opus WEM | no | yes (the embedded Ogg Opus stream is extracted as `.opus`) |
 | `.pck` / `.bnk` containers | no | yes (lists and converts every embedded WEM) |
